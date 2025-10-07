@@ -8,9 +8,10 @@ export const API_CONFIG = {
     UPLOAD: '/api/upload',
     PROCESS_LLM: '/api/process-llm',
     PROCESS_RAG: '/api/process-rag',
-    PROCESS_NER: '/api/process-ner',
+    PROCESS_NER: '/process-pdf',
     GET_RESULTS: '/api/results',
-    DELETE_FILE: '/api/delete'
+    DELETE_FILE: '/api/delete',
+    WEBHOOK: '/webhook'
   },
   
   // Request configuration

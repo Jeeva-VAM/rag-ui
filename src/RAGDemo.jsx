@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { openDB } from 'idb';
 import Sidebar from './Sidebar';
 import ContentArea from './ContentArea';
@@ -17,6 +17,9 @@ const RAGDemo = () => {
   
   // Processing state tracking: { folderId_fileIndex_method: true }
   const [processingStates, setProcessingStates] = useState({});
+  
+  // Processing jobs tracking: { jobId: { folderId, fileIndex, method, status, startTime } }
+  const [processingJobs, setProcessingJobs] = useState({});
   
   // Backend integration toggle - set to true when backend is ready
   const [useBackend, setUseBackend] = useState(false);
@@ -375,20 +378,20 @@ const RAGDemo = () => {
     }
   };
 
-  // Process file with different methods
+  // Process file with different methods (async with webhooks)
   const processFile = async (folderId, fileIndex, method) => {
     const folder = folders.find(f => f.id === folderId);
     if (!folder || !folder.files[fileIndex]) return;
 
     const file = folder.files[fileIndex];
     const processingKey = `${folderId}_${fileIndex}_${method}`;
-    
+
     // Check if this file with this method has already been processed
     const existingResults = folder.results || [];
-    const existingResult = existingResults.find(r => 
+    const existingResult = existingResults.find(r =>
       r.fileName === file.name && r.processingMethod === method
     );
-    
+
     if (existingResult) {
       // If already processed, just show the results for this specific method
       setCurrentResults({ [method.toUpperCase()]: existingResult.result });
@@ -397,95 +400,113 @@ const RAGDemo = () => {
       return;
     }
 
+    // Check if this job is already being processed
+    const existingJob = Object.values(processingJobs).find(job =>
+      job.folderId === folderId && job.fileIndex === fileIndex && job.method === method && job.status === 'processing'
+    );
+
+    if (existingJob) {
+      // Job already in progress, just show processing state
+      setDisplayMode('processing');
+      setCurrentResults(null);
+      setCurrentProcessingMethod(method);
+      return;
+    }
+
     // Set processing state for this specific button
     setProcessingStates(prev => ({ ...prev, [processingKey]: true }));
-    
+
     // Show processing state
     setDisplayMode('processing');
     setCurrentResults(null);
     setCurrentProcessingMethod(method);
 
     try {
-      let result;
-      
       if (useBackend) {
-        // Use real API calls
+        // Generate webhook URL for this frontend instance (for backend to send responses)
+        const webhookUrl = `${window.location.origin}/api/webhook`;
+
+        // Initiate async processing
+        let jobData;
+
         switch (method) {
           case 'llm':
-            result = await processingService.processWithLLM(file.id || `${folderId}_${fileIndex}`, file.name);
+            jobData = await processingService.processWithLLM(file.id || `${folderId}_${fileIndex}`, file.name, webhookUrl);
             break;
           case 'rag':
-            result = await processingService.processWithRAG(file.id || `${folderId}_${fileIndex}`, file.name);
+            jobData = await processingService.processWithRAG(file.id || `${folderId}_${fileIndex}`, file.name, webhookUrl);
             break;
           case 'ner':
-            result = await processingService.processWithNER(file.id || `${folderId}_${fileIndex}`, file.name);
+            jobData = await processingService.processWithNER(file.id || `${folderId}_${fileIndex}`, file.name, file.content, webhookUrl);
             break;
           default:
             throw new Error(`Unknown processing method: ${method}`);
         }
+
+        // Store the processing job
+        const jobId = jobData.job_id || `job_${Date.now()}`;
+        const newJob = {
+          jobId,
+          folderId,
+          fileIndex,
+          method,
+          status: 'processing',
+          startTime: new Date().toISOString(),
+          fileName: file.name
+        };
+
+        setProcessingJobs(prev => ({ ...prev, [jobId]: newJob }));
+
+        // Keep processing state active (spinner will continue until webhook response)
+        console.log(`Started ${method} processing for ${file.name}, job ID: ${jobId}`);
+
       } else {
-        // Use mock responses
+        // Use mock responses for development
         await new Promise(resolve => setTimeout(resolve, 2000));
-        result = generateMockResponse(method, file.name);
+        const result = generateMockResponse(method, file.name);
+
+        const newResult = {
+          id: Date.now(),
+          fileName: file.name,
+          processingMethod: method,
+          timestamp: new Date().toISOString(),
+          result: result.result || result,
+          status: result.status || 'success'
+        };
+
+        // Update folder with new result
+        setFolders(folders.map(f => {
+          if (f.id === folderId) {
+            const updatedResults = [...(f.results || []), newResult];
+            return { ...f, results: updatedResults };
+          }
+          return f;
+        }));
+
+        // Show results and clear processing state
+        setCurrentResults({ [method.toUpperCase()]: newResult.result });
+        setCurrentProcessingMethod(method);
+        setDisplayMode('results');
+        setProcessingStates(prev => {
+          const newState = { ...prev };
+          delete newState[processingKey];
+          return newState;
+        });
       }
 
-      const newResult = {
-        id: Date.now(),
-        fileName: file.name,
-        processingMethod: method,
-        timestamp: new Date().toISOString(),
-        result: result.result || result,
-        status: result.status || 'success'
-      };
-
-      // Update folder with new result
-      setFolders(folders.map(f => {
-        if (f.id === folderId) {
-          const updatedResults = [...(f.results || []), newResult];
-          return { ...f, results: updatedResults };
-        }
-        return f;
-      }));
-
-      // Show only this method's result (no dropdown)
-      setCurrentResults({ [method.toUpperCase()]: newResult.result });
-      setCurrentProcessingMethod(method);
-      setDisplayMode('results');
-      
     } catch (error) {
-      console.error(`Error processing file with ${method}:`, error);
-      
-      // Show error state or fallback to mock
-      const mockResult = generateMockResponse(method, file.name);
-      const newResult = {
-        id: Date.now(),
-        fileName: file.name,
-        processingMethod: method,
-        timestamp: new Date().toISOString(),
-        result: mockResult,
-        status: 'fallback',
-        error: error.message
-      };
+      console.error(`Error initiating ${method} processing:`, error);
 
-      // Update folder with fallback result
-      setFolders(folders.map(f => {
-        if (f.id === folderId) {
-          const updatedResults = [...(f.results || []), newResult];
-          return { ...f, results: updatedResults };
-        }
-        return f;
-      }));
-
-      setCurrentResults({ [method.toUpperCase()]: newResult.result });
-      setCurrentProcessingMethod(method);
-      setDisplayMode('results');
-    } finally {
-      // Clear processing state for this button
+      // Clear processing state on error
       setProcessingStates(prev => {
         const newState = { ...prev };
         delete newState[processingKey];
         return newState;
       });
+
+      // Show error message
+      setDisplayMode('error');
+      setCurrentResults({ error: error.message });
     }
   };
 
@@ -510,10 +531,110 @@ const RAGDemo = () => {
     setExpandedFolders(newExpanded);
   };
 
-  // Toggle backend mode
+    // Toggle backend mode
   const toggleBackend = (enabled) => {
     setUseBackend(enabled);
   };
+  const handleWebhookResponse = useCallback(async (webhookData) => {
+    try {
+      console.log('Received webhook response:', webhookData);
+
+      const { job_id, status, result, error } = webhookData;
+
+      // Find the processing job
+      const job = processingJobs[job_id];
+      if (!job) {
+        console.warn(`Unknown job ID: ${job_id}`);
+        return;
+      }
+
+      // Store the webhook response in IndexedDB
+      await processingService.handleWebhookResponse(webhookData);
+
+      // Update processing job status
+      setProcessingJobs(prev => ({
+        ...prev,
+        [job_id]: {
+          ...job,
+          status: status === 'completed' ? 'completed' : 'failed',
+          endTime: new Date().toISOString()
+        }
+      }));
+
+      // Create result object
+      const newResult = {
+        id: Date.now(),
+        fileName: job.fileName,
+        processingMethod: job.method,
+        timestamp: new Date().toISOString(),
+        result: result || error,
+        status: status === 'completed' ? 'success' : 'error',
+        jobId: job_id
+      };
+
+      // Update folder with new result
+      setFolders(prevFolders => prevFolders.map(f => {
+        if (f.id === job.folderId) {
+          const updatedResults = [...(f.results || []), newResult];
+          return { ...f, results: updatedResults };
+        }
+        return f;
+      }));
+
+      // Clear processing state for this button
+      const processingKey = `${job.folderId}_${job.fileIndex}_${job.method}`;
+      setProcessingStates(prev => {
+        const newState = { ...prev };
+        delete newState[processingKey];
+        return newState;
+      });
+
+      // If this was the currently displayed processing, show results
+      if (currentProcessingMethod === job.method && selectedFile &&
+          selectedFile.folderId === job.folderId && selectedFile.fileIndex === job.fileIndex) {
+        setCurrentResults({ [job.method.toUpperCase()]: newResult.result });
+        setDisplayMode('results');
+      }
+
+      console.log(`Processing completed for job ${job_id}`);
+
+    } catch (error) {
+      console.error('Error handling webhook response:', error);
+    }
+  }, [processingJobs, currentProcessingMethod, selectedFile]);
+
+  // Poll for webhook responses
+  useEffect(() => {
+    const pollInterval = setInterval(async () => {
+      // Check for any pending jobs
+      const pendingJobs = Object.values(processingJobs).filter(job => job.status === 'processing');
+
+      for (const job of pendingJobs) {
+        try {
+          // First check IndexedDB for stored responses
+          let response = await processingService.getWebhookResponse(job.jobId);
+
+          // If not in IndexedDB, check backend
+          if (!response && useBackend) {
+            response = await processingService.checkWebhookResponse(job.jobId);
+            if (response) {
+              // Store it in IndexedDB for future use
+              await processingService.handleWebhookResponse(response);
+            }
+          }
+
+          if (response) {
+            console.log(`Found webhook response for job ${job.jobId}`);
+            await handleWebhookResponse(response);
+          }
+        } catch (error) {
+          console.error(`Error polling for job ${job.jobId}:`, error);
+        }
+      }
+    }, 5000); // Poll every 5 seconds
+
+    return () => clearInterval(pollInterval);
+  }, [processingJobs, handleWebhookResponse, useBackend]);
 
   // Copy result to clipboard
   const copyResult = (text) => {

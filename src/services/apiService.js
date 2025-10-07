@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { openDB } from 'idb';
 import { API_CONFIG, isDevelopment } from '../config/apiConfig.js';
 
 // Create axios instance with default configuration
@@ -94,64 +95,117 @@ export const fileService = {
   }
 };
 
-// Processing service
+// Processing service with webhook support
 export const processingService = {
-  // Process file with LLM
-  processWithLLM: async (fileId, fileName) => {
+  // Process file with LLM - initiates async processing
+  processWithLLM: async (fileId, fileName, webhookUrl) => {
     try {
       const response = await apiClient.post(API_CONFIG.ENDPOINTS.PROCESS_LLM, {
         fileId,
         fileName,
-        method: 'llm'
+        method: 'llm',
+        webhook_url: webhookUrl
       });
-      return response.data;
+      return response.data; // Should return job_id
     } catch (error) {
-      console.error('LLM processing failed:', error);
+      console.error('LLM processing initiation failed:', error);
       throw new Error(`LLM processing failed: ${error.response?.data?.message || error.message}`);
     }
   },
 
-  // Process file with RAG
-  processWithRAG: async (fileId, fileName) => {
+  // Process file with RAG - initiates async processing
+  processWithRAG: async (fileId, fileName, webhookUrl) => {
     try {
       const response = await apiClient.post(API_CONFIG.ENDPOINTS.PROCESS_RAG, {
         fileId,
         fileName,
-        method: 'rag'
+        method: 'rag',
+        webhook_url: webhookUrl
       });
-      return response.data;
+      return response.data; // Should return job_id
     } catch (error) {
-      console.error('RAG processing failed:', error);
+      console.error('RAG processing initiation failed:', error);
       throw new Error(`RAG processing failed: ${error.response?.data?.message || error.message}`);
     }
   },
 
-  // Process file with NER
-  processWithNER: async (fileId, fileName) => {
+  // Process file with NER - initiates async processing
+  processWithNER: async (fileId, fileName, fileContent, webhookUrl) => {
     try {
-      const response = await apiClient.post(API_CONFIG.ENDPOINTS.PROCESS_NER, {
-        fileId,
-        fileName,
-        method: 'ner'
+      // Convert base64 data URL to Blob
+      const response = await fetch(fileContent);
+      const blob = await response.blob();
+
+      // Create FormData with the PDF file
+      const formData = new FormData();
+      formData.append('file', blob, fileName);
+      formData.append('webhook_url', webhookUrl);
+
+      // Send to backend API to initiate processing
+      const apiResponse = await apiClient.post('/process-pdf', formData, {
+        headers: {
+          'Content-Type': 'multipart/form-data',
+        },
+        timeout: 30000, // 30 seconds for initiation
       });
-      return response.data;
+
+      return apiResponse.data; // Should return job_id
     } catch (error) {
-      console.error('NER processing failed:', error);
+      console.error('NER processing initiation failed:', error);
       throw new Error(`NER processing failed: ${error.response?.data?.message || error.message}`);
     }
   },
 
-  // Get processing results
-  getResults: async (fileId, method = null) => {
+  // Check for webhook response from backend
+  checkWebhookResponse: async (jobId) => {
     try {
-      const params = method ? { method } : {};
-      const response = await apiClient.get(`${API_CONFIG.ENDPOINTS.GET_RESULTS}/${fileId}`, {
-        params
-      });
+      const response = await apiClient.get(`${API_CONFIG.ENDPOINTS.WEBHOOK}/${jobId}`);
       return response.data;
     } catch (error) {
-      console.error('Failed to get results:', error);
-      throw new Error(`Get results failed: ${error.response?.data?.message || error.message}`);
+      // Return null if not found (not an error)
+      if (error.response?.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+  },
+
+  // Webhook handler for processing results
+  handleWebhookResponse: async (webhookData) => {
+    try {
+      // webhookData should contain: job_id, status, result, error, etc.
+      console.log('Received webhook response:', webhookData);
+
+      // Store the webhook response in IndexedDB
+      const db = await openDB('RAGDemoDB', 1, {
+        upgrade(db) {
+          if (!db.objectStoreNames.contains('webhookResponses')) {
+            db.createObjectStore('webhookResponses');
+          }
+        },
+      });
+
+      await db.put('webhookResponses', webhookData, webhookData.job_id);
+      db.close();
+
+      console.log('Webhook response stored in IndexedDB');
+      return webhookData;
+    } catch (error) {
+      console.error('Failed to handle webhook response:', error);
+      throw error;
+    }
+  },
+
+  // Get stored webhook response
+  getWebhookResponse: async (jobId) => {
+    try {
+      const db = await openDB('RAGDemoDB', 1);
+      const response = await db.get('webhookResponses', jobId);
+      db.close();
+      return response;
+    } catch (error) {
+      console.error('Failed to get webhook response:', error);
+      return null;
     }
   }
 };
